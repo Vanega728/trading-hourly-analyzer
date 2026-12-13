@@ -1,105 +1,191 @@
 import streamlit as st
 import pandas as pd
-import plotly.express as px
+import numpy as np
+import plotly.graph_objects as go
+import requests
+from datetime import datetime, timezone
+from PIL import Image
 
-st.set_page_config(page_title="Trading Hourly Analyzer", page_icon="📊", layout="wide")
-st.title("📊 Trading Hourly Analyzer")
-st.caption("Analizador de horarios y resultados · MODO DEMO · Sin conexión a IQ Option ni ejecución de órdenes")
-st.warning("Protege tu saldo real. Esta versión solo analiza registros que importes; no genera señales en vivo ni garantiza ganancias.")
+st.set_page_config(page_title="Trading Hourly Analyzer PRO", page_icon="📈", layout="wide")
+st.markdown("""
+<style>
+.block-container{padding-top:1.2rem;max-width:1500px}
+[data-testid="stMetric"]{background:#111827;padding:14px;border:1px solid #263244;border-radius:12px}
+.signal{padding:14px;border-radius:12px;background:#111827;border:1px solid #263244}
+.small{color:#94a3b8;font-size:0.85rem}
+</style>
+""", unsafe_allow_html=True)
 
-REQUIRED = ["timestamp", "asset", "market", "direction", "duration_seconds", "result", "stake", "payout_rate"]
-TEMPLATE = "timestamp,asset,market,direction,duration_seconds,result,stake,payout_rate\n"
+st.title("📈 TRADING HOURLY ANALYZER PRO")
+st.caption("Terminal de análisis técnico · Forex + Crypto · Datos de mercado · Solo DEMO")
+st.warning("MODO DEMO FIJO. Esta aplicación no se conecta a IQ Option, no ejecuta órdenes y no garantiza resultados. No uses sus señales con dinero real.")
+
+BINANCE = "https://api.binance.com/api/v3/klines"
+TWELVE = "https://api.twelvedata.com/time_series"
+
+def get_binance(symbol, interval, limit=500):
+    r = requests.get(BINANCE, params={"symbol": symbol, "interval": interval, "limit": limit}, timeout=12)
+    r.raise_for_status()
+    raw = r.json()
+    cols = ["time","open","high","low","close","volume","close_time","quote_volume","trades","taker_base","taker_quote","ignore"]
+    d = pd.DataFrame(raw, columns=cols)
+    d["time"] = pd.to_datetime(d["time"], unit="ms", utc=True).dt.tz_convert("America/Bogota")
+    for c in ["open","high","low","close","volume"]:
+        d[c] = pd.to_numeric(d[c], errors="coerce")
+    return d[["time","open","high","low","close","volume"]].dropna()
+
+def get_forex(symbol, interval, api_key):
+    r = requests.get(TWELVE, params={"symbol":symbol,"interval":interval,"outputsize":500,"timezone":"America/Bogota","apikey":api_key}, timeout=15)
+    r.raise_for_status()
+    payload = r.json()
+    if "values" not in payload:
+        raise ValueError(payload.get("message", "Twelve Data no devolvió velas. Comprueba API key y plan."))
+    d = pd.DataFrame(payload["values"])
+    d["time"] = pd.to_datetime(d["datetime"], errors="coerce")
+    for c in ["open","high","low","close"]:
+        d[c] = pd.to_numeric(d[c], errors="coerce")
+    d["volume"] = pd.to_numeric(d.get("volume", 0), errors="coerce").fillna(0)
+    return d[["time","open","high","low","close","volume"]].dropna().sort_values("time").reset_index(drop=True)
+
+def indicators(d):
+    x = d.copy()
+    x["ema9"] = x["close"].ewm(span=9, adjust=False).mean()
+    x["ema21"] = x["close"].ewm(span=21, adjust=False).mean()
+    delta = x["close"].diff()
+    gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
+    rs = gain / loss.replace(0, np.nan)
+    x["rsi"] = 100 - (100 / (1 + rs))
+    fast = x["close"].ewm(span=12, adjust=False).mean()
+    slow = x["close"].ewm(span=26, adjust=False).mean()
+    x["macd"] = fast - slow
+    x["macd_signal"] = x["macd"].ewm(span=9, adjust=False).mean()
+    return x
+
+def evaluate(x, confirm=None):
+    if len(x) < 60:
+        return "NO OPERAR", "Datos insuficientes (mínimo 60 velas).", 0
+    a = x.iloc[-1]
+    prev = x.iloc[-2]
+    long_ok = a.ema9 > a.ema21 and a.close > a.ema9 and a.rsi >= 52 and a.rsi <= 68 and a.macd > a.macd_signal and a.macd > prev.macd
+    short_ok = a.ema9 < a.ema21 and a.close < a.ema9 and a.rsi <= 48 and a.rsi >= 32 and a.macd < a.macd_signal and a.macd < prev.macd
+    if confirm is not None and len(confirm) >= 30:
+        c = confirm.iloc[-1]
+        long_ok = long_ok and c.ema9 > c.ema21
+        short_ok = short_ok and c.ema9 < c.ema21
+    if long_ok:
+        return "CALL (DEMO)", "Tendencia, RSI y MACD alineados; confirmación superior positiva.", 4
+    if short_ok:
+        return "PUT (DEMO)", "Tendencia, RSI y MACD alineados; confirmación superior negativa.", 4
+    return "NO OPERAR", "Los filtros estrictos no están alineados. Esperar otra oportunidad.", 0
 
 with st.sidebar:
-    st.header("Configuración")
-    st.info("Zona horaria de análisis: America/Bogota")
-    st.caption("Resultados calculados únicamente con los datos que proporciones.")
+    st.header("⚙️ Configuración")
+    market = st.selectbox("Mercado", ["Criptomonedas", "Forex"])
+    if market == "Criptomonedas":
+        asset = st.selectbox("Activo", ["BTCUSDT","ETHUSDT","BNBUSDT","SOLUSDT","XRPUSDT"])
+        tf = st.selectbox("Temporalidad", ["30 segundos","1 minuto","5 minutos"])
+    else:
+        asset = st.selectbox("Par Forex", ["EUR/USD","GBP/USD","USD/JPY","EUR/JPY","AUD/USD"])
+        tf = st.selectbox("Temporalidad", ["1 minuto","5 minutos"])
+    refresh = st.selectbox("Actualización", ["Manual","Cada 30 segundos","Cada 60 segundos"])
+    st.divider()
+    st.caption("Zona horaria de presentación: Colombia (America/Bogota).")
+    st.caption("Los datos OTC de IQ Option no se infieren de fuentes externas.")
 
-uploaded = st.file_uploader("Carga un CSV de operaciones DEMO", type=["csv"])
-if uploaded is None:
-    st.subheader("Comienza con tus propios datos")
-    st.write("Sube un CSV con el historial de operaciones de práctica. No se inventan operaciones ni estadísticas.")
-    st.download_button("Descargar plantilla CSV", data=TEMPLATE, file_name="plantilla_operaciones_demo.csv", mime="text/csv")
-    st.markdown("""
-    **Columnas requeridas**
-    - **timestamp**: fecha y hora, por ejemplo 2026-12-10 09:30:00
-    - **asset**: por ejemplo EURUSD-OTC
-    - **market**: OTC, FOREX o CRYPTO
-    - **direction**: CALL o PUT
-    - **duration_seconds**: 30, 60, 180 o 300
-    - **result**: WIN, LOSS o DRAW
-    - **stake**: importe simulado de la operación
-    - **payout_rate**: pago neto como proporción de la apuesta; 0.80 equivale a 80%
-    """)
-    st.stop()
+if refresh != "Manual":
+    try:
+        from streamlit_autorefresh import st_autorefresh
+        st_autorefresh(interval=30000 if refresh == "Cada 30 segundos" else 60000, key="market_refresh")
+    except Exception:
+        st.info("Para actualización automática, instala streamlit-autorefresh (incluido en requirements).")
 
+st.subheader("📡 Mercado")
+api_key = st.secrets.get("TWELVE_DATA_API_KEY", "") if market == "Forex" else ""
 try:
-    df = pd.read_csv(uploaded)
-except Exception as exc:
-    st.error(f"No se pudo leer el CSV: {exc}")
+    if market == "Criptomonedas":
+        if tf == "30 segundos":
+            raw = get_binance(asset, "1s", 1000)
+            raw = raw.set_index("time").resample("30s").agg({"open":"first","high":"max","low":"min","close":"last","volume":"sum"}).dropna().reset_index()
+        else:
+            raw = get_binance(asset, "1m" if tf == "1 minuto" else "5m", 500)
+        confirm_raw = get_binance(asset, "5m", 200) if tf != "5 minutos" else None
+    else:
+        if not api_key:
+            st.error("Falta TWELVE_DATA_API_KEY. Configúrala en Streamlit → App settings → Secrets. No pegues la clave en el código ni en GitHub.")
+            st.stop()
+        interval = "1min" if tf == "1 minuto" else "5min"
+        raw = get_forex(asset, interval, api_key)
+        confirm_raw = get_forex(asset, "5min", api_key) if tf == "1 minuto" else None
+    data = indicators(raw)
+    confirm = indicators(confirm_raw) if confirm_raw is not None else None
+except Exception as e:
+    st.error(f"No se pudieron obtener datos: {e}")
+    st.info("Revisa la conexión, el símbolo y los límites del proveedor. No se mostrarán señales sin datos válidos.")
     st.stop()
 
-missing = [c for c in REQUIRED if c not in df.columns]
-if missing:
-    st.error("Faltan estas columnas: " + ", ".join(missing))
+if len(data) < 60:
+    st.error("Historial insuficiente para aplicar los filtros.")
     st.stop()
 
-df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
-for col in ["stake", "payout_rate", "duration_seconds"]:
-    df[col] = pd.to_numeric(df[col], errors="coerce")
-for col in ["result", "market", "direction"]:
-    df[col] = df[col].astype(str).str.upper().str.strip()
-df = df.dropna(subset=["timestamp", "stake", "payout_rate", "duration_seconds"])
-df = df[df["result"].isin(["WIN", "LOSS", "DRAW"])]
-if df.empty:
-    st.error("No hay filas válidas. Revisa las fechas, importes y resultados del CSV.")
-    st.stop()
+signal, reason, score = evaluate(data, confirm)
+last = data.iloc[-1]
+m1,m2,m3,m4 = st.columns(4)
+m1.metric("Activo", asset)
+m2.metric("Último precio", f"{last.close:,.5f}")
+m3.metric("RSI (14)", f"{last.rsi:.1f}")
+m4.metric("Estado", signal)
 
-df["hour"] = df["timestamp"].dt.hour
-df["net_pnl"] = 0.0
-wins_mask = df["result"] == "WIN"
-losses_mask = df["result"] == "LOSS"
-df.loc[wins_mask, "net_pnl"] = df.loc[wins_mask, "stake"] * df.loc[wins_mask, "payout_rate"]
-df.loc[losses_mask, "net_pnl"] = -df.loc[losses_mask, "stake"]
-wins = int(wins_mask.sum())
-losses = int(losses_mask.sum())
-decided = wins + losses
-win_rate = wins / decided * 100 if decided else 0.0
+fig = go.Figure()
+fig.add_trace(go.Candlestick(x=data.time, open=data.open, high=data.high, low=data.low, close=data.close, name="Precio"))
+fig.add_trace(go.Scatter(x=data.time,y=data.ema9,name="EMA 9",line=dict(width=1.5)))
+fig.add_trace(go.Scatter(x=data.time,y=data.ema21,name="EMA 21",line=dict(width=1.5)))
+fig.update_layout(height=560,template="plotly_dark",xaxis_rangeslider_visible=False,margin=dict(l=10,r=10,t=35,b=10),title=f"{asset} · {tf}")
+st.plotly_chart(fig,use_container_width=True)
 
-c1, c2, c3, c4 = st.columns(4)
-c1.metric("Operaciones válidas", f"{len(df)}")
-c2.metric("Acierto (sin empates)", f"{win_rate:.1f}%" if decided else "Sin datos")
-c3.metric("Resultado neto simulado", f"{df['net_pnl'].sum():,.2f}")
-c4.metric("Activos", f"{df['asset'].nunique()}")
+left,right = st.columns([1,1])
+with left:
+    st.markdown("### 🧭 Evaluación del motor")
+    st.markdown(f'<div class="signal"><h2>{signal}</h2><p>{reason}</p><p class="small">Filtros: EMA 9/21 · RSI 14 · MACD · Confirmación 5m cuando aplica.</p></div>',unsafe_allow_html=True)
+    st.metric("MACD", f"{last.macd:.6f}", f"{(last.macd-last.macd_signal):.6f} vs señal")
+with right:
+    st.markdown("### 📊 Datos de mercado")
+    st.write(f"Última vela: {last.time}")
+    st.write(f"Velas analizadas: {len(data)}")
+    st.write("Fuente: Binance Spot" if market == "Criptomonedas" else "Fuente: Twelve Data")
+    st.caption("El estado CALL/PUT es una condición técnica experimental para simulación, no una predicción ni una orden.")
 
-st.subheader("Filtros")
-markets = sorted(df["market"].dropna().unique().tolist())
-assets = sorted(df["asset"].dropna().unique().tolist())
-durations = sorted(df["duration_seconds"].dropna().astype(int).unique().tolist())
-f1, f2, f3 = st.columns(3)
-selected_markets = f1.multiselect("Mercado", markets, default=markets)
-selected_assets = f2.multiselect("Activo", assets, default=assets)
-selected_durations = f3.multiselect("Duración (segundos)", durations, default=durations)
-view = df[df["market"].isin(selected_markets) & df["asset"].isin(selected_assets) & df["duration_seconds"].isin(selected_durations)]
-if view.empty:
-    st.info("No hay operaciones para los filtros seleccionados.")
-    st.stop()
+st.divider()
+st.subheader("🖼️ Analizador de capturas")
+st.write("Carga una captura del gráfico para conservarla y revisarla junto con el contexto del activo. Esta versión muestra la imagen; todavía no ejecuta reconocimiento visual automático de patrones.")
+uploaded = st.file_uploader("Subir captura del gráfico (PNG/JPG/JPEG)", type=["png","jpg","jpeg"], key="chart_image")
+if uploaded:
+    try:
+        img = Image.open(uploaded)
+        st.image(img, caption=f"Captura cargada: {uploaded.name}", use_container_width=True)
+        st.info("La imagen se visualiza para inspección. No se extraen automáticamente precios, indicadores ni señales desde sus píxeles.")
+    except Exception:
+        st.error("No se pudo abrir la imagen.")
 
-st.subheader("Rendimiento por hora (hora registrada)")
-hourly = view.groupby("hour").agg(
-    operations=("result", "size"),
-    wins=("result", lambda s: (s == "WIN").sum()),
-    decided=("result", lambda s: s.isin(["WIN", "LOSS"]).sum()),
-    net_pnl=("net_pnl", "sum")
-).reset_index()
-hourly["win_rate_pct"] = hourly.apply(lambda r: r["wins"] / r["decided"] * 100 if r["decided"] else 0, axis=1)
-fig = px.bar(hourly, x="hour", y="net_pnl", hover_data=["operations", "win_rate_pct"],
-             labels={"hour": "Hora (0–23)", "net_pnl": "Resultado neto simulado"},
-             title="Resultado neto por hora")
-st.plotly_chart(fig, use_container_width=True)
+st.divider()
+st.subheader("🕒 Rendimiento por horario")
+st.write("El análisis horario se habilitará cuando importes un historial suficiente de operaciones demo. No se inventan resultados ni se etiqueta una hora como rentable sin datos.")
+history = st.file_uploader("Importar historial de operaciones demo (CSV)", type=["csv"], key="history_csv")
+if history:
+    try:
+        h = pd.read_csv(history)
+        if not {"timestamp","result"}.issubset(h.columns):
+            st.error("El CSV debe incluir timestamp y result (WIN/LOSS/DRAW).")
+        else:
+            h["timestamp"] = pd.to_datetime(h["timestamp"], errors="coerce")
+            h["hour"] = h.timestamp.dt.hour
+            h["result"] = h.result.astype(str).str.upper()
+            h = h.dropna(subset=["timestamp"])
+            h["win"] = (h.result == "WIN").astype(int)
+            summary = h.groupby("hour").agg(operaciones=("result","size"), ganadoras=("win","sum"), acierto_pct=("win","mean")).reset_index()
+            summary["acierto_pct"] *= 100
+            st.dataframe(summary,use_container_width=True,hide_index=True)
+    except Exception as e:
+        st.error(f"Error leyendo historial: {e}")
 
-st.subheader("Detalle por hora")
-st.dataframe(hourly.rename(columns={"hour":"Hora","operations":"Operaciones","wins":"Ganadoras","net_pnl":"Resultado neto","win_rate_pct":"Acierto (%)"}), use_container_width=True, hide_index=True)
-st.subheader("Historial filtrado")
-st.dataframe(view.sort_values("timestamp", ascending=False), use_container_width=True, hide_index=True)
-st.caption("Un porcentaje histórico no predice resultados futuros. OTC y Forex tradicional son mercados distintos y no deben mezclarse. Usa muestras suficientes y validación fuera de muestra.")
+st.caption("Trading Hourly Analyzer PRO · Construido para investigación y simulación. No conecta con IQ Option ni ejecuta operaciones. OTC requiere datos propios de IQ Option; las cotizaciones externas no son equivalentes.");
