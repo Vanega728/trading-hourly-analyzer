@@ -238,12 +238,19 @@ chart.add_trace(go.Scatter(x=data.time,y=data.ema21,name="Media EMA 21",line=dic
 chart.update_layout(height=540,template="plotly_dark",xaxis_rangeslider_visible=False,margin=dict(l=8,r=8,t=25,b=8),legend=dict(orientation="h",y=1.02),xaxis_title="Hora de Colombia",yaxis_title="Precio")
 st.plotly_chart(chart,use_container_width=True)
 
-st.markdown("### 3. Lectura del analizador")
+st.markdown("### 3. Señal de entrada para simulación")
+st.caption("La señal se calcula únicamente con velas cerradas. No se envía ninguna orden a IQ Option.")
 if signal == "NO OPERAR":
-    st.markdown(f'<div class="signal-card"><div class="signal-title">⏸️ NO OPERAR</div><p>{explanation}</p><span class="pill">Estado: {status}</span></div>',unsafe_allow_html=True)
+    st.markdown(f'<div class="signal-card"><div class="signal-title">⏸️ NO ENTRAR</div><p>{explanation}</p><span class="pill">Acción: ESPERAR</span></div>',unsafe_allow_html=True)
+    st.info("No hay una entrada demo válida ahora. Espera a que cierre una nueva vela y vuelve a analizar. No fuerces una operación.")
 else:
-    st.markdown(f'<div class="signal-card"><div class="signal-title">🧪 {signal}</div><p>{explanation}</p><span class="pill">Solo observación y simulación · No es una orden</span></div>',unsafe_allow_html=True)
-st.caption("No se calcula una probabilidad de éxito. Una coincidencia de indicadores no demuestra ventaja estadística ni predice la siguiente vela.")
+    direction = "CALL ↑ (ALCISTA)" if "CALL" in signal else "PUT ↓ (BAJISTA)"
+    next_bar = last.time + (pd.Timedelta(seconds=30) if timeframe == "30 segundos" else pd.Timedelta(minutes=1) if timeframe == "1 minuto" else pd.Timedelta(minutes=5))
+    expiry_label = "30 segundos" if timeframe == "30 segundos" else "1 minuto" if timeframe == "1 minuto" else "5 minutos"
+    st.markdown(f'<div class="signal-card"><div class="signal-title">🧪 ENTRADA DEMO: {direction}</div><p>{explanation}</p><span class="pill">Configuración técnica detectada</span></div>',unsafe_allow_html=True)
+    st.success(f"Plan de simulación: observar la apertura de la siguiente vela ({next_bar.strftime('%H:%M:%S')} hora Colombia). Dirección detectada: {direction}. Duración de prueba: {expiry_label}.")
+    st.warning("No copies esta señal a una cuenta real. Los precios del proveedor externo pueden diferir de IQ Option y la señal puede fallar; primero registra el resultado en demo.")
+st.caption("La etiqueta CALL/PUT describe una condición técnica pasada, no garantiza el movimiento siguiente. No se calcula una probabilidad de éxito sin validación estadística independiente.")
 
 with st.expander("¿Qué significan los indicadores?"):
     st.markdown("""
