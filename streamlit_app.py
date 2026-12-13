@@ -44,7 +44,7 @@ def get_forex(symbol, interval, api_key):
     d["time"] = pd.to_datetime(d["datetime"], errors="coerce")
     for c in ["open","high","low","close"]:
         d[c] = pd.to_numeric(d[c], errors="coerce")
-    d["volume"] = pd.to_numeric(d.get("volume", 0), errors="coerce").fillna(0)
+    d["volume"] = pd.to_numeric(d["volume"], errors="coerce").fillna(0) if "volume" in d.columns else pd.Series(0, index=d.index)
     return d[["time","open","high","low","close","volume"]].dropna().sort_values("time").reset_index(drop=True)
 
 def indicators(d):
@@ -54,7 +54,7 @@ def indicators(d):
     delta = x["close"].diff()
     gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
     loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
-    rs = gain / loss.replace(0, np.nan)
+    rs = gain / loss.replace(0, 1e-10)
     x["rsi"] = 100 - (100 / (1 + rs))
     fast = x["close"].ewm(span=12, adjust=False).mean()
     slow = x["close"].ewm(span=26, adjust=False).mean()
