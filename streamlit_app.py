@@ -33,13 +33,16 @@ BINANCE_BASES = [
 TWELVE_URL = "https://api.twelvedata.com/time_series"
 BOGOTA = "America/Bogota"
 
-def request_binance_klines(symbol, interval, limit=500):
+def request_binance_klines(symbol, interval, limit=500, start_time=None):
     errors = []
     for base in BINANCE_BASES:
         try:
+            params = {"symbol": symbol, "interval": interval, "limit": min(limit, 1000)}
+            if start_time is not None:
+                params["startTime"] = int(start_time)
             response = requests.get(
                 f"{base}/api/v3/klines",
-                params={"symbol": symbol, "interval": interval, "limit": limit},
+                params=params,
                 headers={"User-Agent": "TradingHourlyAnalyzer/1.0"},
                 timeout=12,
             )
@@ -66,17 +69,35 @@ def request_binance_klines(symbol, interval, limit=500):
 
 def get_crypto(symbol, timeframe):
     if timeframe == "30 segundos":
-        seconds, source = request_binance_klines(symbol, "1s", 1000)
-        if seconds.empty:
-            raise ValueError("No hay velas de 1 segundo completas para construir el gráfico de 30 segundos.")
+        # 60 velas de 30 s requieren al menos 1.800 velas de 1 s.
+        # Binance limita cada respuesta REST a 1.000 velas, por lo que paginamos.
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        cursor = now_ms - (2200 * 1000)
+        chunks = []
+        source = None
+        for _ in range(4):
+            page, source = request_binance_klines(symbol, "1s", 1000, start_time=cursor)
+            if page.empty:
+                break
+            chunks.append(page)
+            last_open_ms = int(page["time"].iloc[-1].tz_convert("UTC").timestamp() * 1000)
+            next_cursor = last_open_ms + 1000
+            if next_cursor <= cursor or len(page) < 1000:
+                break
+            cursor = next_cursor
+            if cursor >= now_ms:
+                break
+        if not chunks:
+            raise ValueError("Binance no devolvió velas de 1 segundo para construir el gráfico de 30 segundos.")
+        seconds = pd.concat(chunks, ignore_index=True).drop_duplicates(subset=["time"]).sort_values("time")
         seconds = seconds.set_index("time")
         bars = seconds.resample("30s", label="left", closed="left").agg({
             "open":"first","high":"max","low":"min","close":"last","volume":"sum"
         }).dropna().reset_index()
-        # Solo conservar intervalos de 30 s que ya terminaron.
+        # Solo conservar intervalos completos y descartar agrupaciones con huecos.
         cutoff = pd.Timestamp.now(tz=BOGOTA).floor("30s")
         bars = bars[bars["time"] < cutoff].reset_index(drop=True)
-        return bars, source, "Binance · velas de 1 s agrupadas en 30 s"
+        return bars, source, "Binance · velas de 1 s paginadas y agrupadas en 30 s"
     interval = "1m" if timeframe == "1 minuto" else "5m"
     bars, source = request_binance_klines(symbol, interval, 500)
     return bars, source, "Binance · mercado Spot"
